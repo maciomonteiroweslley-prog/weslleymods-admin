@@ -1,9 +1,11 @@
-
 const { getDb, json, parseBody, requireAdmin, keyString } = require("./_shared");
+
+const KEY_REGEX = /^WM-[A-F0-9]{8}-[A-F0-9]{8}-[A-F0-9]{8}$/;
 
 exports.handler = async (event) => {
   try {
     requireAdmin(event);
+
     const db = getDb();
     const collection = db.collection("licenses");
 
@@ -12,6 +14,7 @@ exports.handler = async (event) => {
 
       const keys = snap.docs.map(doc => {
         const d = doc.data();
+
         return {
           key: d.key,
           status: d.status,
@@ -36,6 +39,7 @@ exports.handler = async (event) => {
     if (body.action === "create") {
       const days = Number(body.days);
       const deviceLimit = Number(body.deviceLimit);
+      const count = body.count === undefined ? 1 : Number(body.count);
 
       if (![1, 7, 30].includes(days)) {
         return json(400, { error: "Validade inválida." });
@@ -45,34 +49,54 @@ exports.handler = async (event) => {
         return json(400, { error: "Limite de aparelhos inválido." });
       }
 
-      let key, ref;
-
-      for (let i = 0; i < 5; i++) {
-        key = keyString();
-        ref = collection.doc(key);
-        if (!(await ref.get()).exists) break;
-        ref = null;
+      if (!Number.isInteger(count) || count < 1 || count > 100) {
+        return json(400, { error: "A quantidade deve ser de 1 a 100." });
       }
 
-      if (!ref) {
-        return json(500, { error: "Não foi possível gerar uma chave única." });
+      const generated = [];
+
+      for (let i = 0; i < count; i++) {
+        let saved = false;
+
+        for (let attempt = 0; attempt < 10; attempt++) {
+          const key = keyString();
+          const ref = collection.doc(key);
+
+          try {
+            await ref.create({
+              key,
+              status: "active",
+              deviceLimit,
+              devices: [],
+              durationDays: days,
+              createdAt: new Date()
+            });
+
+            generated.push(key);
+            saved = true;
+            break;
+          } catch (error) {
+            if (error.code !== 6 && error.code !== "already-exists") {
+              throw error;
+            }
+          }
+        }
+
+        if (!saved) {
+          throw new Error("Não foi possível gerar uma key única.");
+        }
       }
 
-      await ref.create({
-        key,
-        status: "active",
-        deviceLimit,
-        devices: [],
-        durationDays: days,
-        createdAt: new Date()
+      return json(201, {
+        ok: true,
+        count: generated.length,
+        keys: generated,
+        key: generated.length === 1 ? generated[0] : undefined
       });
-
-      return json(201, { ok: true, key });
     }
 
     if (body.action === "block" || body.action === "unblock") {
-      if (typeof body.key !== "string" ||
-          !/^WM-[A-F0-9]{8}-[A-F0-9]{8}-[A-F0-9]{8}$/.test(body.key)) {
+      if (typeof body.key !== "string" || !KEY_REGEX.test(body.key)) {
         return json(400, { error: "Key inválida." });
       }
 
@@ -88,6 +112,49 @@ exports.handler = async (event) => {
       });
 
       return json(200, { ok: true });
+    }
+
+    if (body.action === "deleteMany") {
+      if (!Array.isArray(body.keys) || body.keys.length < 1 || body.keys.length > 400) {
+        return json(400, { error: "Seleção inválida. Escolha de 1 a 400 keys." });
+      }
+
+      const keys = [...new Set(body.keys)];
+
+      if (!keys.every(key => typeof key === "string" && KEY_REGEX.test(key))) {
+        return json(400, { error: "A seleção contém uma key inválida." });
+      }
+
+      const batch = db.batch();
+
+      for (const key of keys) {
+        batch.delete(collection.doc(key));
+      }
+
+      await batch.commit();
+
+      return json(200, { ok: true, deleted: keys.length });
+    }
+
+    if (body.action === "deleteAll") {
+      let deleted = 0;
+
+      while (true) {
+        const snap = await collection.limit(400).get();
+
+        if (snap.empty) break;
+
+        const batch = db.batch();
+
+        snap.docs.forEach(doc => batch.delete(doc.ref));
+
+        await batch.commit();
+        deleted += snap.size;
+
+        if (snap.size < 400) break;
+      }
+
+      return json(200, { ok: true, deleted });
     }
 
     return json(400, { error: "Ação inválida." });
